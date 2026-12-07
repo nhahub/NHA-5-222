@@ -1,0 +1,100 @@
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+
+file_path = r"C:\Users\moata\Documents\Graduation Project Data.csv"
+df = pd.read_csv(file_path)
+
+target = "electricity_generation"
+
+df = df.sort_values(["country", "year"]).reset_index(drop=True)
+g = df.groupby("country")[target]
+
+df["lag_1"] = g.shift(1)
+df["lag_2"] = g.shift(2)
+df["lag_3"] = g.shift(3)
+df["roll_mean_3"] = g.shift(1).rolling(3).mean()
+df["yoy_growth"] = (df["lag_1"] - df["lag_2"]) / df["lag_2"].replace(0, np.nan)
+
+model_df = df.dropna(subset=["lag_1"]).copy()
+
+for col in ["country", "Region"]:
+    model_df[col] = model_df[col].astype("category")
+
+feature_cols = [
+    "country",
+    "Region",
+    "year",
+    "gdp",
+    "population",
+    "lag_1",
+    "lag_2",
+    "lag_3",
+    "roll_mean_3",
+    "yoy_growth",
+]
+
+train = model_df[model_df["year"] <= 2021].dropna(subset=[target]).copy()
+test = model_df[model_df["year"] > 2021].copy()
+
+X_train, y_train = train[feature_cols], train[target]
+X_test, y_test = test[feature_cols], test[target]
+
+model = HistGradientBoostingRegressor(
+    categorical_features="from_dtype",
+    random_state=42,
+)
+model.fit(X_train, y_train)
+
+raw_preds = model.predict(X_test)
+test["pred_electricity_generation"] = np.clip(raw_preds, 0, None)
+
+eval_df = test.dropna(subset=[target]).copy()
+mae = mean_absolute_error(eval_df[target], eval_df["pred_electricity_generation"])
+rmse = root_mean_squared_error(eval_df[target], eval_df["pred_electricity_generation"])
+
+print(f"Train rows: {len(X_train)}, Test rows: {len(X_test)}")
+print(f"MAE: {mae:.4f} | RMSE: {rmse:.4f}")
+
+# 1. Train on year-over-year growth where that growth value exists
+train_growth_df = train.dropna(subset=["yoy_growth", target]).copy()
+y_train_growth = train_growth_df["yoy_growth"]
+
+growth_model = HistGradientBoostingRegressor(
+    categorical_features="from_dtype",
+    random_state=42,
+)
+growth_model.fit(train_growth_df[feature_cols], y_train_growth)
+
+# 2. Predict growth for test rows, then multiply by last year's real value (lag_1)
+pred_growth = growth_model.predict(X_test)
+test["pred_growth_based"] = np.clip(test["lag_1"] * (1 + pred_growth), 0, None)
+
+# 3. Score only rows that have a real answer
+eval_growth = test.dropna(subset=[target, "pred_growth_based"]).copy()
+g_mae = mean_absolute_error(eval_growth[target], eval_growth["pred_growth_based"])
+g_rmse = root_mean_squared_error(eval_growth[target], eval_growth["pred_growth_based"])
+
+print(f"Growth MAE: {g_mae:.4f} | Growth RMSE: {g_rmse:.4f}")
+
+next_year_df = (
+    df.sort_values(["country", "year"])
+    .groupby("country", as_index=False)
+    .last()
+    .dropna(subset=[target])
+    .copy()
+)
+
+next_year_df["target_year"] = next_year_df["year"] + 1
+pred_growth = growth_model.predict(next_year_df[feature_cols])
+next_year_df["pred_next_year"] = np.clip(
+    next_year_df[target] * (1 + pred_growth), 0, None
+)
+
+pred_2025_only = next_year_df[next_year_df["target_year"] == 2025]
+print(pred_2025_only[["country", "year", "target_year", target, "pred_next_year"]].head(15))
+
+pred_2025_only[["country", "year", "target_year", target, "pred_next_year"]].to_csv(
+    "electricity_2025_predictions.csv", index=False
+)
